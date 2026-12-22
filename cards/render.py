@@ -1,5 +1,6 @@
 """Render the live cards for the profile README: stats from the GitHub GraphQL
-API (CI, every 6 hours) and the music card from Spotify (served by api/music.py).
+API (CI, every 6 hours) and the music card from Spotify (served by api/music.py;
+api/play.py is its link).
 Each is skipped when its keys aren't set. Pass `stats` or `music` to render one.
 Run: STATS_TOKEN=$(gh auth token) python cards/render.py
 The Spotify keys are the SPOTIFY_* names below; spotify_login.py creates them.
@@ -181,6 +182,14 @@ def clip(text, n):
     return text if len(text) <= n else text[:n - 1].rstrip() + "…"
 
 
+def cover(images, px):
+    """URL of the smallest image at least px wide, else the first; None if there are none."""
+    images = images or []
+    best = min((i for i in images if (i.get("width") or 0) >= px), key=lambda i: i["width"],
+               default=images[0] if images else None)
+    return best["url"] if best else None
+
+
 def parse_music(current, recent, now):
     """The playing track if there is one, else the last finished one."""
     item = (current or {}).get("item") or {}
@@ -192,17 +201,14 @@ def parse_music(current, recent, now):
         when = ago(now - datetime.fromisoformat(recent["items"][0]["played_at"].replace("Z", "+00:00")))
     else:
         return None
-    images = t["album"].get("images") or []  # local files have none
-    # smallest cover that still looks sharp at 108px on a 2x screen
-    art = min((i for i in images if (i.get("width") or 0) >= 216), key=lambda i: i["width"],
-              default=images[0] if images else None)
     return {
         "track": t["name"],
         "artist": ", ".join(a["name"] for a in t["artists"]),
         "album": t["album"]["name"],
         "playing": playing,
         "ago": when,
-        "art": art["url"] if art else None,
+        "art": cover(t["album"].get("images"), 216),  # 108px on a 2x screen; local files have none
+        "url": (t.get("external_urls") or {}).get("spotify"),
     }
 
 
@@ -259,16 +265,32 @@ def optional(fn, *args):
         return None
 
 
-def fetch_music(keys):
+def access_token(keys):
     client_id, secret, refresh = keys
-    token = token_request(client_id, secret, grant_type="refresh_token", refresh_token=refresh)["access_token"]
-    with ThreadPoolExecutor(3) as pool:
+    return token_request(client_id, secret, grant_type="refresh_token", refresh_token=refresh)["access_token"]
+
+
+def fetch_track(token):
+    with ThreadPoolExecutor(2) as pool:
         current = pool.submit(spotify, token, "player/currently-playing")
         recent = pool.submit(spotify, token, "player/recently-played?limit=1")
-        top = pool.submit(optional, spotify, token, "top/artists?time_range=short_term&limit=3")
-        m = parse_music(current.result(), recent.result(), datetime.now(timezone.utc))
+        return parse_music(current.result(), recent.result(), datetime.now(timezone.utc))
+
+
+def fetch_top(token):
+    items = spotify(token, "top/artists?time_range=short_term&limit=3")["items"]
+    with ThreadPoolExecutor(3) as pool:
+        photos = pool.map(fetch_art, [cover(a.get("images"), 48) for a in items])
+        return [{"name": a["name"], "photo": p} for a, p in zip(items, photos)]
+
+
+def fetch_music(keys):
+    token = access_token(keys)
+    with ThreadPoolExecutor(1) as pool:
+        top = pool.submit(optional, fetch_top, token)
+        m = fetch_track(token)
         if m:
-            m.update(art=fetch_art(m["art"]), top=[a["name"] for a in (top.result() or {"items": []})["items"]])
+            m.update(art=fetch_art(m["art"]), top=top.result() or [])
     return m
 
 
@@ -300,9 +322,16 @@ def music_svg(m, theme="sunset"):
 
     # top artists share the card instead of adding another one
     body += f'<text x="{R}" y="54" fill="{t["muted"]}" font-size="15" font-weight="500">Top artists lately</text>'
-    for i, name in enumerate(m["top"]):
-        body += (f'<text x="{R}" y="{82 + i * 24}" fill="{t["ink"]}" font-size="16" font-weight="500">'
-                 f'{escape(clip(name, 24))}</text>')
+    for i, a in enumerate(m["top"]):
+        cy = 77 + i * 28
+        if a["photo"]:
+            body += (f'<clipPath id="top{i}"><circle cx="{R + 12}" cy="{cy}" r="12"/></clipPath>'
+                     f'<image href="{a["photo"]}" x="{R}" y="{cy - 12}" width="24" height="24" '
+                     f'preserveAspectRatio="xMidYMid slice" clip-path="url(#top{i})"/>')
+        else:  # keeps the names lined up
+            body += f'<circle cx="{R + 12}" cy="{cy}" r="12" fill="{t["ink"]}" fill-opacity=".12"/>'
+        body += (f'<text x="{R + 34}" y="{cy + 5}" fill="{t["ink"]}" font-size="16" font-weight="500">'
+                 f'{escape(clip(a["name"], 20))}</text>')
     if not m["top"]:
         body += f'<text x="{R}" y="82" fill="{t["muted"]}" font-size="16" font-weight="500">Nothing yet</text>'
 
@@ -311,7 +340,7 @@ def music_svg(m, theme="sunset"):
     label += f', from {m["album"]}' if m["album"] else ""
     label += "."
     if m["top"]:
-        label += " Top artists lately: " + ", ".join(m["top"]) + "."
+        label += " Top artists lately: " + ", ".join(a["name"] for a in m["top"]) + "."
     return glass_svg("music", theme, W, MUSIC_H, label, body)
 
 
@@ -334,6 +363,19 @@ def live_music(theme="sunset"):
         print(f"spotify failed: {e!r}")
         m = None
     return (music_svg(m, theme), 60) if m else (music_offline_svg(theme), 10)
+
+
+def live_track_url():
+    """Where clicking the card goes: the track on Spotify, or Spotify itself."""
+    home = "https://open.spotify.com/"
+    keys = spotify_keys()
+    try:
+        m = fetch_track(access_token(keys)) if keys else None
+    except Exception as e:  # a click should always land somewhere
+        print(f"spotify failed: {e!r}")
+        m = None
+    url = m and m["url"]
+    return url if url and url.startswith(home) else home
 
 
 def render_music(m, theme="sunset"):

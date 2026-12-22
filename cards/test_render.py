@@ -15,7 +15,7 @@ NOW = datetime(2026, 10, 13, 12, 0, tzinfo=timezone.utc)
 
 def track(name="Better Together", artists=("Jack Johnson",), album="In Between Dreams", sizes=(640, 300, 64)):
     return {"type": "track", "name": name, "artists": [{"name": a} for a in artists],
-            "album": {"name": album, "images": [{"url": f"https://i.scdn.co/{w}", "width": w} for w in sizes]}}
+            "external_urls": {"spotify": "https://open.spotify.com/track/1"}, "album": {"name": album, "images": [{"url": f"https://i.scdn.co/{w}", "width": w} for w in sizes]}}
 
 
 def recent(t=None):
@@ -87,7 +87,7 @@ class Render(unittest.TestCase):
     def svg(self, **kw):
         m = {"track": "Better Together", "artist": "Jack Johnson", "album": "In Between Dreams",
              "playing": False, "ago": "11h ago", "art": None,
-             "top": ["She & Him", "Clairo", "Men I Trust"]}
+             "top": [{"name": n, "photo": None} for n in ("She & Him", "Clairo", "Men I Trust")]}
         m.update(kw)
         render.render_music(m)
         return (render.ASSETS / "music.svg").read_text(encoding="utf-8")
@@ -128,14 +128,20 @@ class Render(unittest.TestCase):
         self.assertIn(">Men I Trust<", s)
         self.assertIn("Top artists lately: She &amp; Him, Clairo, Men I Trust", s)  # aria-label
 
+    def test_top_artist_photos(self):
+        s = self.svg(top=[{"name": "Clairo", "photo": "data:image/jpeg;base64,BBBB"}, {"name": "Laufey", "photo": None}])
+        self.assertIn('href="data:image/jpeg;base64,BBBB"', s)
+        self.assertIn('clip-path="url(#top0)"', s)
+        self.assertNotIn("#top1", s)  # no photo: a plain dot instead
+
     def test_top_artists_empty(self):
         s = self.svg(top=[])
         self.assertIn("Nothing yet", s)
         self.assertNotIn("Top artists lately:", s)
 
     def test_long_artist_in_top_clipped(self):
-        s = self.svg(top=["y" * 40])
-        self.assertIn(">" + "y" * 23 + "…</text>", s)
+        s = self.svg(top=[{"name": "y" * 40, "photo": None}])
+        self.assertIn(">" + "y" * 19 + "…</text>", s)
 
 
 KEYS = {k: "x" for k in render.SPOTIFY_KEYS}
@@ -248,7 +254,7 @@ class Fetch(unittest.TestCase):
             if path.startswith("top/"):
                 if isinstance(top, Exception):
                     raise top
-                return {"items": [{"name": n} for n in top]}
+                return {"items": [{"name": n, "images": []} for n in top]}
             return recent() if "recently" in path else None
         with mock.patch.object(render, "token_request", return_value={"access_token": "tok"}), \
                 mock.patch.object(render, "spotify", api), \
@@ -257,12 +263,30 @@ class Fetch(unittest.TestCase):
 
     def test_combines_everything(self):
         m = self.fetch(["Clairo", "Men I Trust"])
-        self.assertEqual((m["track"], m["art"], m["top"]), ("Better Together", "data:art", ["Clairo", "Men I Trust"]))
+        self.assertEqual((m["track"], m["art"], m["top"]), ("Better Together", "data:art", [
+            {"name": "Clairo", "photo": "data:art"}, {"name": "Men I Trust", "photo": "data:art"}]))
 
     def test_top_artists_failing_keeps_the_card(self):
         with mock.patch("builtins.print"):
             m = self.fetch(RuntimeError("HTTP 500"))
         self.assertEqual((m["track"], m["top"]), ("Better Together", []))
+
+
+class TrackUrl(unittest.TestCase):
+    def url(self, **kw):
+        with mock.patch.dict(os.environ, KEYS), mock.patch.object(render, "access_token", return_value="tok"), \
+                mock.patch.object(render, "fetch_track", **kw), mock.patch("builtins.print"):
+            return render.live_track_url()
+
+    def test_goes_to_the_track(self):
+        self.assertEqual(self.url(return_value=render.parse_music(None, recent(), NOW)), "https://open.spotify.com/track/1")
+
+    def test_falls_back_to_spotify(self):
+        home = "https://open.spotify.com/"
+        self.assertEqual(self.url(return_value=None), home)
+        self.assertEqual(self.url(return_value={"url": None}), home)  # local file
+        self.assertEqual(self.url(return_value={"url": "https://evil.example/"}), home)
+        self.assertEqual(self.url(side_effect=RuntimeError("HTTP 500")), home)
 
 
 class Login(unittest.TestCase):
