@@ -29,10 +29,17 @@ class Helpers(unittest.TestCase):
         self.assertEqual(render.ago(timedelta(hours=3, minutes=59)), "3h ago")
         self.assertEqual(render.ago(timedelta(days=2, hours=5)), "2d ago")
 
-    def test_clip(self):
-        self.assertEqual(render.clip("short", 10), "short")
-        self.assertEqual(render.clip("exactly10!", 10), "exactly10!")
-        self.assertEqual(render.clip("a very long title", 8), "a very…")
+    def test_fit(self):
+        self.assertEqual(render.fit("short", 10, 100), "short")
+        self.assertEqual(render.fit("a very long title", 10, 42), "a very…")
+        self.assertEqual(render.fit("", 10, 50), "")
+
+    def test_fit_stays_inside_for_wide_text(self):
+        for c in ("W", "m", "i", "あ", "한", "Ж", "🎵"):
+            out = render.fit(c * 200, 28, 464)
+            self.assertTrue(out.endswith("…"))
+            self.assertLessEqual(sum(map(render.char_em, out)) * 28, 464)
+        self.assertGreater(len(render.fit("Everything in Its Right Place" * 2, 28, 464)), 24)
 
 
 class Parse(unittest.TestCase):
@@ -119,29 +126,25 @@ class Render(unittest.TestCase):
     def test_long_title_clipped(self):
         s = self.svg(track="x" * 200)
         # visible line is cut; the aria-label keeps the full title on purpose
-        self.assertIn(">" + "x" * 23 + "…</text>", s)
+        self.assertRegex(s, ">x{24,30}…</text>")
 
     def test_top_artists_column(self):
         s = self.svg()
         self.assertIn(">Top artists lately<", s)
-        self.assertIn(">She &amp; Him<", s)
-        self.assertIn(">Men I Trust<", s)
+        self.assertNotIn(">She &amp; Him<", s)  # photos only; names are for screen readers
         self.assertIn("Top artists lately: She &amp; Him, Clairo, Men I Trust", s)  # aria-label
 
     def test_top_artist_photos(self):
         s = self.svg(top=[{"name": "Clairo", "photo": "data:image/jpeg;base64,BBBB"}, {"name": "Laufey", "photo": None}])
         self.assertIn('href="data:image/jpeg;base64,BBBB"', s)
         self.assertIn('clip-path="url(#top0)"', s)
-        self.assertNotIn("#top1", s)  # no photo: a plain dot instead
+        self.assertNotIn("#top1", s)
+        self.assertIn(">L</text>", s)  # no photo: an initial instead
 
     def test_top_artists_empty(self):
         s = self.svg(top=[])
         self.assertIn("Nothing yet", s)
         self.assertNotIn("Top artists lately:", s)
-
-    def test_long_artist_in_top_clipped(self):
-        s = self.svg(top=[{"name": "y" * 40, "photo": None}])
-        self.assertIn(">" + "y" * 19 + "…</text>", s)
 
 
 KEYS = {k: "x" for k in render.SPOTIFY_KEYS}

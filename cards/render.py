@@ -11,6 +11,7 @@ import base64
 import json
 import os
 import sys
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -178,8 +179,32 @@ def ago(delta):
     return f"{m // (60 * 24)}d ago"
 
 
-def clip(text, n):
-    return text if len(text) <= n else text[:n - 1].rstrip() + "…"
+def char_em(c):
+    """Upper bound on a character's width in ems, measured from the card font.
+    Scripts it doesn't cover (CJK, emoji) fall back to wider system fonts."""
+    if unicodedata.combining(c):
+        return 0
+    if ord(c) >= 0x1F000 or unicodedata.category(c) == "So":
+        return 1.4
+    if c in "mwMW%@":
+        return .93
+    if c in " iljtfrI.,:;!|'()[]-/":
+        return .42
+    if ord(c) >= 0x250 and unicodedata.category(c)[0] != "P" or unicodedata.east_asian_width(c) in "WF":
+        return 1
+    return .72 if c.isupper() or c == "&" else .6
+
+
+def fit(text, size, width):
+    """Cut text with an ellipsis so it stays inside width px at this font size."""
+    room = width / size
+    if sum(map(char_em, text)) <= room:
+        return text
+    room -= char_em("…")
+    n = 0
+    while (room := room - char_em(text[n])) >= 0:
+        n += 1
+    return text[:n].rstrip(" ,-(") + "…"
 
 
 def cover(images, px):
@@ -280,7 +305,7 @@ def fetch_track(token):
 def fetch_top(token):
     items = spotify(token, "top/artists?time_range=short_term&limit=3")["items"]
     with ThreadPoolExecutor(3) as pool:
-        photos = pool.map(fetch_art, [cover(a.get("images"), 48) for a in items])
+        photos = pool.map(fetch_art, [cover(a.get("images"), 96) for a in items])
         return [{"name": a["name"], "photo": p} for a, p in zip(items, photos)]
 
 
@@ -298,7 +323,9 @@ def music_svg(m, theme="sunset"):
     """The card as markup; api/music.py serves this live."""
     t = GLASS.get(theme, GLASS["sunset"])
     W, A, Y = 840, 108, 26  # A: art size, Y: art top
-    X, R = 26 + A + 24, 600  # track column, top artists column
+    X, R = 26 + A + 24, 646  # track column, top artists column (its photos end 20px from the edge, like the art)
+
+    room = R - 24 - X  # the song never runs into the artist photos
 
     if m["art"]:
         body = (f'<clipPath id="art"><rect x="26" y="{Y}" width="{A}" height="{A}" rx="10"/></clipPath>'
@@ -316,24 +343,26 @@ def music_svg(m, theme="sunset"):
         body += f'<text x="{X + 28}" y="54" fill="{t["muted"]}" font-size="15" font-weight="500">Now playing</text>'
     else:
         body += f'<text x="{X}" y="54" fill="{t["muted"]}" font-size="15" font-weight="500">Last played {m["ago"]}</text>'
-    body += (f'<text x="{X}" y="92" fill="{t["ink"]}" font-size="28" font-weight="700" letter-spacing="-0.5">'
-             f'{escape(clip(m["track"], 24))}</text>'
-             f'<text x="{X}" y="120" fill="{t["muted"]}" font-size="17" font-weight="500">{escape(clip(m["artist"], 34))}</text>')
+    # fit() works from estimated widths, so the clip is there in case one is off
+    body += (f'<clipPath id="song"><rect x="{X}" y="60" width="{room}" height="74"/></clipPath><g clip-path="url(#song)">'
+             f'<text x="{X}" y="92" fill="{t["ink"]}" font-size="28" font-weight="700" letter-spacing="-0.5">'
+             f'{escape(fit(m["track"], 28, room))}</text>'
+             f'<text x="{X}" y="120" fill="{t["muted"]}" font-size="17" font-weight="500">{escape(fit(m["artist"], 17, room))}</text></g>')
 
     # top artists share the card instead of adding another one
     body += f'<text x="{R}" y="54" fill="{t["muted"]}" font-size="15" font-weight="500">Top artists lately</text>'
-    for i, a in enumerate(m["top"]):
-        cy = 77 + i * 28
+    for i, a in enumerate(m["top"]):  # 48px photos, level with the title and artist lines
+        x, cx = R + i * 60, R + i * 60 + 24
         if a["photo"]:
-            body += (f'<clipPath id="top{i}"><circle cx="{R + 12}" cy="{cy}" r="12"/></clipPath>'
-                     f'<image href="{a["photo"]}" x="{R}" y="{cy - 12}" width="24" height="24" '
+            body += (f'<clipPath id="top{i}"><circle cx="{cx}" cy="96" r="24"/></clipPath>'
+                     f'<image href="{a["photo"]}" x="{x}" y="72" width="48" height="48" '
                      f'preserveAspectRatio="xMidYMid slice" clip-path="url(#top{i})"/>')
-        else:  # keeps the names lined up
-            body += f'<circle cx="{R + 12}" cy="{cy}" r="12" fill="{t["ink"]}" fill-opacity=".12"/>'
-        body += (f'<text x="{R + 34}" y="{cy + 5}" fill="{t["ink"]}" font-size="16" font-weight="500">'
-                 f'{escape(clip(a["name"], 20))}</text>')
+        else:
+            body += (f'<circle cx="{cx}" cy="96" r="24" fill="{t["ink"]}" fill-opacity=".12"/>'
+                     f'<text x="{cx}" y="102" text-anchor="middle" fill="{t["ink"]}" font-size="18" '
+                     f'font-weight="700">{escape(a["name"][:1])}</text>')
     if not m["top"]:
-        body += f'<text x="{R}" y="82" fill="{t["muted"]}" font-size="16" font-weight="500">Nothing yet</text>'
+        body += f'<text x="{R}" y="92" fill="{t["muted"]}" font-size="16" font-weight="500">Nothing yet</text>'
 
     verb = "Now playing" if m["playing"] else "Last played"
     label = f'{verb} on Spotify: {m["track"]} by {m["artist"]}'
