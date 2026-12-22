@@ -1,7 +1,8 @@
 """Render the live cards for the profile README: stats from the GitHub GraphQL
-API (CI, every 6 hours) and the music card from Last.fm (served by api/music.py).
-Each is skipped when its key isn't set. Pass `stats` or `music` to render one.
-Run: STATS_TOKEN=$(gh auth token) LASTFM_API_KEY=... python cards/render.py
+API (CI, every 6 hours) and the music card from Spotify (served by api/music.py).
+Each is skipped when its keys aren't set. Pass `stats` or `music` to render one.
+Run: STATS_TOKEN=$(gh auth token) python cards/render.py
+The Spotify keys are the SPOTIFY_* names below; spotify_login.py creates them.
 
 The static images (hero, projects, skills, contact, banner) come from scene.py.
 """
@@ -18,12 +19,8 @@ from html import escape
 from pathlib import Path
 
 USER = "rdgonzaga"
-LASTFM_USER = "Reniaaar"
-LASTFM_PLACEHOLDER = "2a96cbd8b46e442fc41c2b86b821562f"  # Last.fm's grey star "no art" image
+SPOTIFY_KEYS = ("SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET", "SPOTIFY_REFRESH_TOKEN")
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
-MANILA = timezone(timedelta(hours=8))  # days for the weekly sparkline; fixed offset, no tzdata needed
-WEEK_PAGES = 5  # 200 scrobbles a page, so the sparkline counts up to 1,000 plays a week
-
 
 
 # ---------- glass cards ----------
@@ -167,7 +164,7 @@ def render_stats(s):
         (ASSETS / f"stats-{theme}.svg").write_text(stats_svg(s, theme), encoding="utf-8")
 
 
-# ---------- last played from Last.fm ----------
+# ---------- last played from Spotify ----------
 
 def ago(delta):
     m = int(delta.total_seconds() // 60)
@@ -184,75 +181,59 @@ def clip(text, n):
     return text if len(text) <= n else text[:n - 1].rstrip() + "…"
 
 
-def parse_music(recent, info, now):
-    tracks = recent["recenttracks"]["track"]
-    if isinstance(tracks, dict):  # Last.fm collapses a one-item list into an object
-        tracks = [tracks]
-    if not tracks:
+def parse_music(current, recent, now):
+    """The playing track if there is one, else the last finished one."""
+    item = (current or {}).get("item") or {}
+    playing = bool((current or {}).get("is_playing")) and item.get("type") == "track"  # podcasts don't count
+    if playing:
+        t, when = item, None
+    elif recent["items"]:
+        t = recent["items"][0]["track"]
+        when = ago(now - datetime.fromisoformat(recent["items"][0]["played_at"].replace("Z", "+00:00")))
+    else:
         return None
-    # while something is playing it comes first, ahead of the last finished track
-    t = tracks[0]
-    playing = t.get("@attr", {}).get("nowplaying") == "true"
-    art = next((i["#text"] for i in t.get("image", []) if i["size"] == "extralarge"), "")
+    images = t["album"].get("images") or []  # local files have none
+    # smallest cover that still looks sharp at 108px on a 2x screen
+    art = min((i for i in images if (i.get("width") or 0) >= 216), key=lambda i: i["width"],
+              default=images[0] if images else None)
     return {
         "track": t["name"],
-        "artist": t["artist"]["#text"],
-        "album": t["album"]["#text"],
+        "artist": ", ".join(a["name"] for a in t["artists"]),
+        "album": t["album"]["name"],
         "playing": playing,
-        "ago": None if playing else ago(now - datetime.fromtimestamp(int(t["date"]["uts"]), timezone.utc)),
-        "scrobbles": int(info["user"]["playcount"]),
-        "art": art if art and LASTFM_PLACEHOLDER not in art else None,
+        "ago": when,
+        "art": art["url"] if art else None,
     }
 
 
-def parse_top(data):
-    artists = data["topartists"]["artist"]
-    if isinstance(artists, dict):
-        artists = [artists]
-    return [(a["name"], int(a["playcount"])) for a in artists[:3]]
+def spotify_keys():
+    """(client id, client secret, refresh token), or None if any is missing."""
+    keys = tuple(os.environ.get(k) for k in SPOTIFY_KEYS)
+    return keys if all(keys) else None
 
 
-def parse_playcount(data):
-    n = int(data["track"].get("userplaycount", 0))
-    return n or None
+def fetch_json(req):
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                body = resp.read()
+            return json.loads(body) if body else None  # 204: nothing is playing
+        except urllib.error.HTTPError as e:
+            if e.code < 500 or attempt:
+                # the body names the cause; invalid_grant means rerun spotify_login.py
+                raise RuntimeError(f"HTTP {e.code}: {e.read()[:300].decode(errors='replace')}") from e
 
 
-def week_start(now):
-    """Midnight in Manila six days back, so the window is the last 7 local days."""
-    today = now.astimezone(MANILA).replace(hour=0, minute=0, second=0, microsecond=0)
-    return (today - timedelta(days=6)).astimezone(timezone.utc)
+def token_request(client_id, secret, **form):
+    basic = base64.b64encode(f"{client_id}:{secret}".encode()).decode()
+    return fetch_json(urllib.request.Request(
+        "https://accounts.spotify.com/api/token", data=urllib.parse.urlencode(form).encode(),
+        headers={"Authorization": f"Basic {basic}"}))
 
 
-def parse_week(pages, now):
-    first = week_start(now).astimezone(MANILA).date()
-    days = [0] * 7
-    for page in pages:
-        tracks = page["recenttracks"]["track"]
-        for t in [tracks] if isinstance(tracks, dict) else tracks:
-            if "date" not in t:  # the now-playing track isn't a scrobble yet
-                continue
-            day = datetime.fromtimestamp(int(t["date"]["uts"]), MANILA).date()
-            i = (day - first).days
-            if 0 <= i < 7:
-                days[i] += 1
-    return {"total": int(pages[0]["recenttracks"]["@attr"]["total"]), "days": days}
-
-
-def lastfm(key, method, **params):
-    q = urllib.parse.urlencode({"method": method, "user": LASTFM_USER, "api_key": key,
-                                "format": "json", "limit": 1, **params})
-    url = f"https://ws.audioscrobbler.com/2.0/?{q}"
-    try:
-        resp = urllib.request.urlopen(url, timeout=20)
-    except urllib.error.HTTPError as e:
-        if e.code < 500:
-            raise
-        resp = urllib.request.urlopen(url, timeout=20)  # Last.fm throws the odd 500; one retry clears most
-    with resp:
-        out = json.load(resp)
-    if "error" in out:
-        raise RuntimeError(out.get("message", out["error"]))
-    return out
+def spotify(token, path):
+    return fetch_json(urllib.request.Request(
+        f"https://api.spotify.com/v1/me/{path}", headers={"Authorization": f"Bearer {token}"}))
 
 
 def fetch_art(url):
@@ -260,23 +241,13 @@ def fetch_art(url):
     if not url:
         return None
     try:
-        with urllib.request.urlopen(url, timeout=20) as resp:
+        with urllib.request.urlopen(url, timeout=5) as resp:
             kind = resp.headers.get_content_type()
             data = resp.read()
     except OSError as e:
         print(f"album art skipped: {e}")
         return None
     return f"data:{kind};base64,{base64.b64encode(data).decode()}"
-
-
-def fetch_week(key, now):
-    def page(n):
-        return lastfm(key, "user.getrecenttracks", limit=200, page=n,
-                      **{"from": int(week_start(now).timestamp())})
-    first = page(1)
-    pages = min(int(first["recenttracks"]["@attr"]["totalPages"]), WEEK_PAGES)
-    with ThreadPoolExecutor(4) as pool:
-        return parse_week([first, *pool.map(page, range(2, pages + 1))], now)
 
 
 def optional(fn, *args):
@@ -288,17 +259,16 @@ def optional(fn, *args):
         return None
 
 
-def fetch_music(key):
-    now = datetime.now(timezone.utc)
-    m = parse_music(lastfm(key, "user.getrecenttracks"), lastfm(key, "user.getinfo"), now)
-    if m:
-        with ThreadPoolExecutor(4) as pool:
-            art = pool.submit(fetch_art, m["art"])
-            top = pool.submit(lastfm, key, "user.gettopartists", period="7day", limit=3)
-            plays = pool.submit(optional, lambda: parse_playcount(lastfm(
-                key, "track.getInfo", artist=m["artist"], track=m["track"], username=LASTFM_USER)))
-            week = pool.submit(optional, fetch_week, key, now)
-            m.update(art=art.result(), top=parse_top(top.result()), plays=plays.result(), week=week.result())
+def fetch_music(keys):
+    client_id, secret, refresh = keys
+    token = token_request(client_id, secret, grant_type="refresh_token", refresh_token=refresh)["access_token"]
+    with ThreadPoolExecutor(3) as pool:
+        current = pool.submit(spotify, token, "player/currently-playing")
+        recent = pool.submit(spotify, token, "player/recently-played?limit=1")
+        top = pool.submit(optional, spotify, token, "top/artists?time_range=short_term&limit=3")
+        m = parse_music(current.result(), recent.result(), datetime.now(timezone.utc))
+        if m:
+            m.update(art=fetch_art(m["art"]), top=[a["name"] for a in (top.result() or {"items": []})["items"]])
     return m
 
 
@@ -306,7 +276,7 @@ def music_svg(m, theme="sunset"):
     """The card as markup; api/music.py serves this live."""
     t = GLASS.get(theme, GLASS["sunset"])
     W, A, Y = 840, 108, 26  # A: art size, Y: art top
-    X, R = 26 + A + 24, 600  # track column, this-week column
+    X, R = 26 + A + 24, 600  # track column, top artists column
 
     if m["art"]:
         body = (f'<clipPath id="art"><rect x="26" y="{Y}" width="{A}" height="{A}" rx="10"/></clipPath>'
@@ -320,61 +290,48 @@ def music_svg(m, theme="sunset"):
         for i, d in enumerate((0, .3, .15, .45)):
             body += (f'<rect class="eq" style="animation-delay:{d}s" x="{X + i * 5}" y="42" '
                      f'width="3" height="12" rx="1" fill="{t["accent"]}"/>')
-    plays = m.get("plays")
-    count = f' · {plays:,} play{"s" if plays != 1 else ""}' if plays else ""
     if m["playing"]:
-        body += f'<text x="{X + 28}" y="54" fill="{t["muted"]}" font-size="15" font-weight="500">Now playing{count}</text>'
+        body += f'<text x="{X + 28}" y="54" fill="{t["muted"]}" font-size="15" font-weight="500">Now playing</text>'
     else:
-        body += f'<text x="{X}" y="54" fill="{t["muted"]}" font-size="15" font-weight="500">Last played {m["ago"]}{count}</text>'
+        body += f'<text x="{X}" y="54" fill="{t["muted"]}" font-size="15" font-weight="500">Last played {m["ago"]}</text>'
     body += (f'<text x="{X}" y="92" fill="{t["ink"]}" font-size="28" font-weight="700" letter-spacing="-0.5">'
              f'{escape(clip(m["track"], 24))}</text>'
              f'<text x="{X}" y="120" fill="{t["muted"]}" font-size="17" font-weight="500">{escape(clip(m["artist"], 34))}</text>')
 
-    # this week's top artists share the card instead of adding another one
-    week = m.get("week")
-    head = f'{week["total"]:,} plays this week' if week else "This week"
-    body += f'<text x="{R}" y="54" fill="{t["muted"]}" font-size="15" font-weight="500">{head}</text>'
-    if week:  # plays per day, oldest first, right-aligned with the counts below
-        peak = max(week["days"]) or 1
-        for i, n in enumerate(week["days"]):
-            h = max(2, round(16 * n / peak))
-            fill, op = (t["accent"], .9) if n else (t["ink"], .2)
-            body += (f'<rect class="spark" x="{W - 32 - 53 + i * 8}" y="{54 - h}" width="5" height="{h}" '
-                     f'rx="1" fill="{fill}" fill-opacity="{op}"/>')
-    for i, (name, plays) in enumerate(m["top"]):
-        y = 82 + i * 24
-        body += (f'<text x="{R}" y="{y}" fill="{t["ink"]}" font-size="16" font-weight="500">{escape(clip(name, 18))}</text>'
-                 f'<text x="{W - 32}" y="{y}" text-anchor="end" fill="{t["muted"]}" font-size="16" font-weight="500">{plays}</text>')
+    # top artists share the card instead of adding another one
+    body += f'<text x="{R}" y="54" fill="{t["muted"]}" font-size="15" font-weight="500">Top artists lately</text>'
+    for i, name in enumerate(m["top"]):
+        body += (f'<text x="{R}" y="{82 + i * 24}" fill="{t["ink"]}" font-size="16" font-weight="500">'
+                 f'{escape(clip(name, 24))}</text>')
     if not m["top"]:
         body += f'<text x="{R}" y="82" fill="{t["muted"]}" font-size="16" font-weight="500">Nothing yet</text>'
 
     verb = "Now playing" if m["playing"] else "Last played"
     label = f'{verb} on Spotify: {m["track"]} by {m["artist"]}'
     label += f', from {m["album"]}' if m["album"] else ""
-    label += f". {m['scrobbles']:,} scrobbles."
-    if week:
-        label += f" {week['total']:,} plays in the last 7 days."
+    label += "."
     if m["top"]:
-        label += " Top this week: " + ", ".join(n for n, _ in m["top"]) + "."
+        label += " Top artists lately: " + ", ".join(m["top"]) + "."
     return glass_svg("music", theme, W, MUSIC_H, label, body)
 
 
 def music_offline_svg(theme="sunset"):
-    """Shown by the live endpoint when Last.fm can't be reached."""
+    """Shown by the live endpoint when Spotify can't be reached."""
     t = GLASS.get(theme, GLASS["sunset"])
     body = (f'<text x="30" y="54" fill="{t["muted"]}" font-size="15" font-weight="500">Last played</text>'
             f'<text x="30" y="92" fill="{t["ink"]}" font-size="26" font-weight="700" letter-spacing="-0.5">'
-            f'Last.fm is taking a nap, back soon</text>')
-    return glass_svg("music", theme, 840, MUSIC_H, "Last played on Spotify: Last.fm is unavailable right now.", body)
+            f'Spotify is taking a nap, back soon</text>')
+    return glass_svg("music", theme, 840, MUSIC_H, "Last played on Spotify: it is unavailable right now.", body)
 
 
-def live_music(key, theme="sunset"):
+def live_music(theme="sunset"):
     """(svg, seconds Vercel's CDN may cache it). Failures get a short TTL so
-    the real card comes back soon after Last.fm does."""
+    the real card comes back soon after Spotify does."""
+    keys = spotify_keys()
     try:
-        m = fetch_music(key) if key else None
+        m = fetch_music(keys) if keys else None
     except Exception as e:  # any failure should still produce an image, not a 500
-        print(f"last.fm failed: {e!r}")
+        print(f"spotify failed: {e!r}")
         m = None
     return (music_svg(m, theme), 60) if m else (music_offline_svg(theme), 10)
 
@@ -393,9 +350,9 @@ if __name__ == "__main__":
         else:
             print("no STATS_TOKEN/GITHUB_TOKEN set, skipped stats")
     if "music" in targets:
-        key = os.environ.get("LASTFM_API_KEY")
-        music = fetch_music(key) if key else None
+        keys = spotify_keys()
+        music = fetch_music(keys) if keys else None
         if music:
             render_music(music)
         else:
-            print("no LASTFM_API_KEY or no scrobbles yet, skipped music.svg")
+            print("no SPOTIFY_* keys or nothing played yet, skipped music.svg")
